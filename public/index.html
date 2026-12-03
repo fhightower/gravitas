@@ -111,30 +111,33 @@ function startSolo(){
 
 // ---------- multiplayer ----------
 let lobbyWs, roomWs, ms = null, msDeadline = 0, myJumped = false, laneMap = new Map(), ended = false;
-let myToken = null, champTimer = null;
+let myToken = null, champTimer = null, stayBtn = null, stayDeadline = 0;
 const CHAMP_RESULTS_MS = 3500;   // how long a winner sees the results before rejoining the line
 const wsUrl = path => `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}${path}`;
 const me = () => ms?.players.find(p => p.pid === ms.you);
 const myLane = () => laneMap.get(ms?.you);
 
-// champ = your token from the game you just won: rejoin at the front of the line
-function play(name, champ){
-  mode = 'queue';
-  const status = el('div', { textContent: champ ? 'you won — staying on…' : 'joining the line…' });
+// rejoin = your token from the game that just ended: stay on (winners go to the front of the line)
+function play(name, rejoin, won){
+  mode = 'queue'; stayBtn = null; clearTimeout(champTimer);
+  const status = el('div', { textContent: won ? 'you won — staying on…' : rejoin ? 'staying on…' : 'joining the line…' });
   showUI(status,
          el('div', { className: 'dim', textContent: `one game at a time · up to ${ROOM_SIZE} players · winner stays on` }),
          el('div', { className: 'dim', textContent: `starts at ${ROOM_SIZE} players, or after 20s with 2+` }),
          el('button', { textContent: 'cancel', onclick: leave }));
   let matched = false;
   let url = '/lobby?name=' + encodeURIComponent(name.trim());
-  if (champ) url += '&champ=' + encodeURIComponent(champ);
+  if (rejoin) url += '&rejoin=' + encodeURIComponent(rejoin);
   lobbyWs = new WebSocket(wsUrl(url));
+  // only let go of the old game once the lobby has us, so the lobby sees "stayed", not "left"
+  lobbyWs.onopen = () => { const r = roomWs; roomWs = null; r?.close(); };
   lobbyWs.onmessage = e => {
     const m = JSON.parse(e.data);
     if (m.type === 'queue') status.textContent =
-        m.champ ? (m.busy ? 'you won — staying on for the next game…' : `you won — waiting for challengers… ${m.count}/${m.size}`)
-      : m.busy  ? `game in progress · you’re #${m.position} in line`
-      :           `finding players… ${m.count}/${m.size}`;
+        m.champ    ? (m.busy ? 'you won — staying on for the next game…' : `you won — waiting for challengers… ${m.count}/${m.size}`)
+      : m.deciding ? `next game starting soon · you’re #${m.position} in line`
+      : m.busy     ? `game in progress · you’re #${m.position} in line`
+      :              `finding players… ${m.count}/${m.size}`;
     else if (m.type === 'matched'){ matched = true; joinRoom(m.room, m.token); }
     else if (m.type === 'error'){ matched = true; showMessage(m.msg); }
   };
@@ -151,7 +154,7 @@ function joinRoom(room, token){
 
 function leave(){
   const l = lobbyWs, r = roomWs;
-  lobbyWs = roomWs = null; ended = true;
+  lobbyWs = roomWs = null; ended = true; stayBtn = null;
   clearTimeout(champTimer);
   showMenu();
   l?.close(); r?.close();
@@ -182,39 +185,65 @@ function onRoomMsg(m){
     }
   }
 
-  if (m.phase === 'done' && prev?.phase !== 'done'){
-    ended = true;
-    showResults(m);
-    // winner stays on: after a moment to see the results, rejoin at the front of the line
-    if (m.winners.includes(m.you)){
-      const token = myToken;
-      champTimer = setTimeout(() => {
-        if (mode !== 'multi') return;
-        roomWs?.close();
-        play(store.get('gravitas-name') || '', token);
-      }, CHAMP_RESULTS_MS);
+  if (m.phase === 'done'){
+    if (prev?.phase !== 'done'){
+      ended = true; stayDeadline = 0;
+      // winner stays on: after a moment to see the results, rejoin at the front of the line
+      if (m.winners.includes(m.you)){
+        const token = myToken;
+        champTimer = setTimeout(() => { if (mode === 'multi') play(store.get('gravitas-name') || '', token, true); }, CHAMP_RESULTS_MS);
+      }
     }
+    // a little under the server's window so a last-second click still counts
+    if (m.stayRemaining != null && !stayDeadline) stayDeadline = performance.now() + m.stayRemaining - 500;
+    showResults(m);
   }
   else if (m.phase !== 'connecting') hideUI();
 }
 
 function showResults(m){
+  stayBtn = null;
+  const name = store.get('gravitas-name') || '';
   const youWon = m.winners.includes(m.you);
+  const mine = me();
+  const canStay = mine && (mine.status === 'active' || mine.status === 'crashed') &&
+                  (!stayDeadline || performance.now() < stayDeadline);
   const winnerNames = m.players.filter(p => m.winners.includes(p.pid)).map(p => p.name).join(', ');
   const rows = [...m.players]
     .sort((a, b) => b.score - a.score)
     .map(p => el('tr', { className: m.winners.includes(p.pid) ? 'win' : '' },
       el('td', { textContent: p.name + (p.pid === m.you ? ' (you)' : '') }),
       el('td', { textContent: p.status === 'active' ? p.score.toFixed(1) : p.status })));
+
+  let actions;
+  if (youWon){
+    actions = [el('div', { className: 'dim', textContent: 'you stay on for the next game…' }),
+               el('button', { textContent: 'leave', onclick: leave })];
+  } else if (canStay){
+    const note = m.queued == null ? 'stay on for the next game?'
+      : m.queued === 0 ? 'nobody’s waiting — stay on for the next game?'
+      : `${m.queued} waiting — stay on and you’ll play after them`;
+    stayBtn = el('button', { textContent: 'stay on', onclick: () => play(name, myToken) });
+    actions = [el('div', { className: 'dim', textContent: note }), stayBtn,
+               el('button', { textContent: 'leave', onclick: leave })];
+  } else {
+    actions = [el('button', { textContent: 'play again', onclick: () => play(name) }),
+               el('button', { textContent: 'menu', onclick: leave })];
+  }
   showUI(
     el('h1', { textContent: youWon ? 'you win' : winnerNames ? `${winnerNames} wins` : 'nobody wins', className: youWon ? 'win' : '' }),
     el('table', {}, ...rows),
-    ...(youWon
-      ? [el('div', { className: 'dim', textContent: 'you stay on for the next game…' }),
-         el('button', { textContent: 'leave', onclick: leave })]
-      : [el('button', { textContent: 'play again', onclick: () => play(store.get('gravitas-name') || '') }),
-         el('button', { textContent: 'menu', onclick: leave })]),
+    ...actions,
   );
+}
+
+// stay-on countdown on the results screen; when it runs out, fall back to play again / menu
+function tickStay(t){
+  if (!stayBtn || !stayDeadline) return;
+  const secs = Math.ceil((stayDeadline - t) / 1000);
+  if (secs > 0) stayBtn.textContent = `stay on (${secs}s)`;
+  else if (mode === 'multi' && ms?.phase === 'done') showResults(ms);
+  else stayBtn = null;
 }
 
 const canJumpMulti = () =>
@@ -258,6 +287,7 @@ function frame(t){
   // don't get booted for holding too long: auto-release just before the deadline
   if (holding && mode === 'multi' && t > msDeadline - 300) release();
   for (const l of lanes) step(l, dt);
+  tickStay(t);
   draw(t);
   requestAnimationFrame(frame);
 }

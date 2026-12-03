@@ -6,8 +6,9 @@ Hold space to charge, release to jump. Get as close to the ceiling as you can wi
 - **Play**: one game at a time, up to 4 players; everyone else waits in line. A game starts with 4, or with
   2+ once the second person in line has waited 20s. Everyone jumps each round, then everyone's jumps are shown.
   10 seconds to jump or you're booted. Hitting the ceiling wipes your score. 4 rounds, best 3 summed, highest wins.
-- **Winner stays on**: the winner (or tied winners) goes to the front of the line for the next game. The next
-  game waits up to 15s for them to rejoin. Everyone else can press **play again** to go to the back of the line.
+- **After a game**: the winner (or tied winners) stays on automatically, at the front of the line. Everyone
+  else gets 15s to choose **stay on** (go after anyone already waiting) or **leave**. If there are free seats,
+  the next game starts as soon as everyone has decided, with no extra wait.
 
 ## Layout
 

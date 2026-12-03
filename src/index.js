@@ -1,13 +1,12 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
-  ROOM_SIZE, THROWS, JUMP_MS, LOBBY_WAIT_MS, REVEAL_MS,
+  ROOM_SIZE, THROWS, JUMP_MS, LOBBY_WAIT_MS, REVEAL_MS, STAY_MS,
   randomSetup, heightRatio, toPct, crashed, bestSum,
 } from '../public/shared.js';
 
 const CONNECT_MS = 10_000;        // time for matched players to open their room connection
 const CLEANUP_MS = 5 * 60_000;    // finished rooms delete their storage after this
 const MAX_GAME_MS = 90_000;       // safety net: free the game slot if a game never reports that it ended
-const CHAMP_HOLD_MS = 15_000;     // how long the next game waits for the last game's winner(s) to rejoin
 const LOBBY_NAME = 'main';
 
 const isUpgrade = req => req.headers.get('Upgrade')?.toLowerCase() === 'websocket';
@@ -42,17 +41,24 @@ export default {
 
 // ---------------------------------------------------------------------------
 // Lobby: one global instance. Holds the line of waiting players and allows only one
-// game at a time. When a game ends its winner(s) stay on: they get a reserved spot at
-// the front of the line, and the next game waits (up to CHAMP_HOLD_MS) for them to rejoin.
+// game at a time.
+//
+// When a game ends, everyone still in it gets a reserved spot for STAY_MS:
+//   - winner(s) stay on automatically and go to the front of the line
+//   - other players can choose "stay on" and go after whoever was already waiting
+// Players returning this way skip the usual 20s wait, so if seats are free the next game
+// starts as soon as everyone has decided (leaving / closing the tab counts as deciding).
 // Uses the hibernation API, so an idle lobby costs nothing.
 // ---------------------------------------------------------------------------
 export class Lobby extends DurableObject {
   constructor(ctx, env){
     super(ctx, env);
-    // st.busy  = { room, until } while a game is running
-    // st.champs = [{ token, name }] winners of the last game who haven't rejoined yet; held until st.champsUntil
+    // st.busy     = { room, until } while a game is running
+    // st.reserved = [{ token, name, champ }] players from the last game who haven't decided yet
+    // st.holdUntil = when the reservations expire
     ctx.blockConcurrencyWhile(async () => {
-      this.st = (await ctx.storage.get('st')) ?? { busy: null, champs: [], champsUntil: 0 };
+      const saved = (await ctx.storage.get('st')) ?? {};
+      this.st = { busy: saved.busy ?? null, reserved: saved.reserved ?? [], holdUntil: saved.holdUntil ?? 0 };
     });
   }
 
@@ -63,25 +69,26 @@ export class Lobby extends DurableObject {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
 
-    // a winner of the last game rejoining with their old room token keeps their name and goes to the front
-    const champToken = params.get('champ');
-    const champ = champToken && this.holdingChamps() && this.st.champs.find(c => c.token === champToken);
-    if (champ){
-      this.st.champs = this.st.champs.filter(c => c !== champ);
+    // a player from the last game coming back with their old room token
+    const rejoin = params.get('rejoin');
+    const r = rejoin && Date.now() < this.st.holdUntil && this.st.reserved.find(x => x.token === rejoin);
+    if (r){
+      this.st.reserved = this.st.reserved.filter(x => x !== r);
       await this.save();
     }
 
+    const t = Date.now();
     server.serializeAttachment({
       pid: crypto.randomUUID().slice(0, 8),   // public id, shown to other players
       token: crypto.randomUUID(),             // secret, used to join the room
-      name: champ ? champ.name : cleanName(params.get('name')),
-      champ: !!champ, t: Date.now(),
+      name: r ? r.name : cleanName(params.get('name')),
+      champ: !!r?.champ,
+      t,                                      // place in line
+      w: r ? 0 : t,                           // when they started waiting (returning players count as waited)
     });
     await this.update();
     return new Response(null, { status: 101, webSocket: client });
   }
-
-  holdingChamps(){ return this.st.champs.length > 0 && Date.now() < this.st.champsUntil; }
 
   // the line: returning winners first, then everyone else in arrival order
   waiting(exclude){
@@ -92,29 +99,39 @@ export class Lobby extends DurableObject {
       .sort((x, y) => (y.a.champ - x.a.champ) || (x.a.t - y.a.t));
   }
 
+  // Hold the next game while players from the last one are still deciding:
+  // always for an undecided winner, and for anyone else only while there are free seats.
+  holding(list){
+    const st = this.st;
+    if (!st.reserved.length || Date.now() >= st.holdUntil) return false;
+    return st.reserved.some(r => r.champ) || list.length < ROOM_SIZE;
+  }
+
   // Start the next game if the slot is free and enough players are in line, tell everyone
   // in line where they stand, and set the alarm for the next time something could change.
   async update(exclude){
     const st = this.st;
     if (st.busy && Date.now() >= st.busy.until){ st.busy = null; await this.save(); }
-    if (st.champs.length && !this.holdingChamps()){ st.champs = []; await this.save(); }
+    if (st.reserved.length && Date.now() >= st.holdUntil){ st.reserved = []; await this.save(); }
 
+    const waitedSince = p => p.a.w ?? p.a.t;
     let list = this.waiting(exclude);
-    if (!st.busy && !this.holdingChamps()){
+    if (!st.busy && !this.holding(list)){
       // full game right away, or 2+ once the second player in line has waited long enough
       if (list.length >= ROOM_SIZE) await this.startMatch(list.slice(0, ROOM_SIZE));
-      else if (list.length >= 2 && Date.now() >= list[1].a.t + LOBBY_WAIT_MS) await this.startMatch(list);
+      else if (list.length >= 2 && Date.now() >= waitedSince(list[1]) + LOBBY_WAIT_MS) await this.startMatch(list);
       list = this.waiting(exclude);
     }
 
+    const hold = this.holding(list);
     list.forEach((p, i) => send(p.ws, {
       type: 'queue', count: list.length, size: ROOM_SIZE, position: i + 1,
-      busy: !!st.busy || this.holdingChamps(), champ: p.a.champ,
+      busy: !!st.busy || hold, deciding: !st.busy && hold, champ: !!p.a.champ,
     }));
 
     const next = st.busy ? st.busy.until
-      : this.holdingChamps() ? st.champsUntil
-      : list.length >= 2 ? list[1].a.t + LOBBY_WAIT_MS
+      : hold ? st.holdUntil
+      : list.length >= 2 ? waitedSince(list[1]) + LOBBY_WAIT_MS
       : null;
     if (next == null) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(next);
@@ -122,15 +139,24 @@ export class Lobby extends DurableObject {
 
   async alarm(){ await this.update(); }
 
-  // called by the Room over RPC when its game ends
-  async gameOver(room, winners){
+  // called by the Room over RPC when its game ends; players = everyone still in it
+  async gameOver(room, players){
+    const queued = this.waiting().length;
     if (this.st.busy?.room === room){
       this.st.busy = null;
-      this.st.champs = winners.map(w => ({ token: w.token, name: w.name }));
-      this.st.champsUntil = Date.now() + CHAMP_HOLD_MS;
+      this.st.reserved = players.map(p => ({ token: p.token, name: p.name, champ: !!p.champ }));
+      this.st.holdUntil = Date.now() + STAY_MS;
       await this.save();
     }
     await this.update();
+    return { queued };
+  }
+
+  // called by the Room when a player from the last game leaves instead of staying on
+  async decline(token){
+    const before = this.st.reserved.length;
+    this.st.reserved = this.st.reserved.filter(r => r.token !== token);
+    if (this.st.reserved.length !== before){ await this.save(); await this.update(); }
   }
 
   async startMatch(group){
@@ -232,6 +258,11 @@ export class Room extends DurableObject {
     if (!p) return;
     p.connected = false;
     if (p.status === 'active' && this.s.phase !== 'done') p.status = 'left';
+    // leaving the results screen without staying on frees their reserved spot right away
+    // (players who stayed on already used their spot, so the lobby ignores this for them)
+    if (this.s.phase === 'done' && this.s.reported){
+      try { await this.lobby().decline(p.token); } catch {}
+    }
     this.check();
     await this.commit();
   }
@@ -323,22 +354,33 @@ export class Room extends DurableObject {
   async commit(){
     await this.ctx.storage.put('s', this.s);
     await this.ctx.storage.setAlarm(this.s.deadline);
+    this.broadcast();
+
+    // free the game slot and reserve spots for everyone still here, so they can stay on
+    if (this.s.phase === 'done' && !this.s.reported){
+      const s = this.s;
+      s.reported = true;
+      s.stayUntil = Date.now() + STAY_MS;
+      await this.ctx.storage.put('s', s);
+      try {
+        const stayers = s.players
+          .filter(p => p.connected && (p.status === 'active' || p.status === 'crashed'))
+          .map(p => ({ token: p.token, name: p.name, champ: s.winners.includes(p.pid) }));
+        const r = await this.lobby().gameOver(this.ctx.id.toString(), stayers);
+        s.queued = r?.queued ?? 0;
+        await this.ctx.storage.put('s', s);
+        this.broadcast();
+      } catch (err){ console.error('could not notify lobby', err); }   // lobby falls back to MAX_GAME_MS
+    }
+  }
+
+  lobby(){ return this.env.LOBBY.get(this.env.LOBBY.idFromName(LOBBY_NAME)); }
+
+  broadcast(){
     const now = Date.now();
     for (const ws of this.ctx.getWebSockets()){
       const pid = ws.deserializeAttachment()?.pid;
       if (pid) send(ws, this.view(pid, now));
-    }
-
-    // free the game slot so the lobby can start the next game
-    if (this.s.phase === 'done' && !this.s.reported){
-      this.s.reported = true;
-      await this.ctx.storage.put('s', this.s);
-      try {
-        const winners = this.s.players
-          .filter(p => this.s.winners.includes(p.pid))
-          .map(p => ({ token: p.token, name: p.name }));
-        await this.env.LOBBY.get(this.env.LOBBY.idFromName(LOBBY_NAME)).gameOver(this.ctx.id.toString(), winners);
-      } catch (err){ console.error('could not notify lobby', err); }   // lobby falls back to MAX_GAME_MS
     }
   }
 
@@ -357,6 +399,9 @@ export class Room extends DurableObject {
       // other players' jumps are only sent once everyone has jumped
       results: s.phase === 'reveal' || s.phase === 'done' ? s.results : null,
       winners: s.winners,
+      // after the game: how many people were already waiting, and time left to choose stay on / leave
+      queued: s.queued ?? null,
+      stayRemaining: s.stayUntil ? Math.max(0, s.stayUntil - now) : null,
     };
   }
 }

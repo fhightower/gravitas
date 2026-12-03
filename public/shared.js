@@ -9,6 +9,7 @@ export const ROOM_SIZE = 4;         // max players; only one multiplayer game ru
 export const JUMP_MS = 10_000;      // time each player has to jump per round
 export const LOBBY_WAIT_MS = 20_000;// start with fewer players after this long (min 2)
 export const REVEAL_MS = 4_000;     // time to show everyone's jumps before next round
+export const STAY_MS = 15_000;      // after a game: time players have to choose stay on / leave
 
 export const G_MIN = 1.0, G_MAX = 3.2;      // gravity, screen-heights per second^2
 export const GAP_MIN = 0.35, GAP_MAX = 0.9; // ceiling distance, fraction of usable height
