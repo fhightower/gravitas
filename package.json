@@ -1,0 +1,14 @@
+{
+  "name": "gravitas",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:local": "node dev/server.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.165.0",
+    "ws": "^8.23.1"
+  }
+}

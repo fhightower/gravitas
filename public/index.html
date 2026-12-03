@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gravitas</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;overflow:hidden;font:16px ui-monospace,Menlo,monospace}
+  canvas{display:block;width:100vw;height:100vh;background:#000}
+  #ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+      gap:14px;padding:16px;background:rgba(0,0,0,.85);text-align:center}
+  #ui[hidden]{display:none}
+  #ui h1{font-weight:400;letter-spacing:.35em;margin:0 0 16px}
+  #ui button,#ui input{font:inherit;color:#fff;background:#000;border:2px solid #fff;padding:8px 22px;width:220px}
+  #ui button{cursor:pointer}
+  #ui button:hover,#ui button:focus-visible{background:#fff;color:#000;outline:none}
+  #ui input{text-align:center}
+  #ui input:focus{outline:none;border-color:#888}
+  #ui .dim{color:#888;font-size:13px}
+  #ui .win{color:#3bff6a}
+  #ui table{border-collapse:collapse;margin:4px 0 10px}
+  #ui td{padding:3px 12px;text-align:left}
+  #ui td:last-child{text-align:right}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui" hidden></div>
+<script type="module">
+import { THROWS, CHARGE_TIME, ROOM_SIZE, randomSetup, heightRatio, toPct, crashed, bestAvg } from './shared.js';
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d'), ui = document.getElementById('ui');
+const R = 16, CEIL_THICK = 30;
+let W, H, GROUND;
+function resize(){ W = cv.width = innerWidth; H = cv.height = innerHeight; GROUND = H - 100; }
+resize(); addEventListener('resize', resize);
+
+// ---------- screen-space physics ----------
+let setup = randomSetup();                         // { gMul, gapFrac }
+const usable = () => GROUND - CEIL_THICK - 20;
+const GAP    = () => usable() * setup.gapFrac;     // launchpad to ceiling underside
+const SAFE   = () => GAP() - 2 * R;                // highest the ball can go without touching
+const grav   = () => setup.gMul * H;
+
+const makeLane = o => ({ y: 0, vy: 0, flying: false, ratio: 0, hit: false, ...o });
+function launch(l, ratio){
+  l.ratio = ratio; l.hit = false; l.y = 0; l.flying = true;
+  l.vy = Math.sqrt(2 * grav() * Math.min(ratio, 50) * SAFE());
+}
+function step(l, dt){
+  if (!l.flying) return;
+  l.vy -= grav() * dt; l.y += l.vy * dt;
+  if (l.y >= SAFE()){
+    if (crashed(l.ratio)){
+      l.y = SAFE();
+      if (!l.hit){ l.hit = true; l.vy = -Math.abs(l.vy) * 0.3; l.onHit?.(); }
+    } else l.y = SAFE() - 1;
+  }
+  if (l.y <= 0 && l.vy < 0){ l.y = 0; l.vy = 0; l.flying = false; l.onLand?.(); }
+}
+
+// ---------- ui overlay ----------
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+function showUI(...nodes){ ui.replaceChildren(...nodes); ui.hidden = false; }
+function hideUI(){ document.activeElement?.blur(); ui.hidden = true; }
+const store = {
+  get(k){ try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v){ try { localStorage.setItem(k, v); } catch {} },
+};
+
+let mode = 'menu';          // menu | queue | solo | multi
+let lanes = [];
+let charge = 0, holding = false;
+
+function showMenu(){
+  mode = 'menu'; lanes = []; holding = false;
+  const name = el('input', { value: store.get('gravitas-name') || '', maxLength: 16, placeholder: 'your name' });
+  name.oninput = () => store.set('gravitas-name', name.value);
+  showUI(
+    el('h1', { textContent: 'gravitas' }),
+    name,
+    el('button', { textContent: 'play', onclick: () => play(name.value) }),
+    el('button', { textContent: 'practice', onclick: startSolo }),
+    el('div', { className: 'dim', textContent: 'hold space to charge · release to jump · don’t touch the ceiling' }),
+  );
+}
+function showMessage(text){
+  showUI(el('div', { textContent: text }), el('button', { textContent: 'menu', onclick: showMenu }));
+}
+
+// ---------- practice (single player) ----------
+let solo, high = +store.get('gravitas-high-pct') || 0;
+function startSolo(){
+  setup = randomSetup();
+  const lane = makeLane({ you: true });
+  solo = { lane, left: THROWS, throws: [], state: 'play', crashed: false, score: 0, newHigh: false, highAt: 0 };
+  lane.onHit = () => { solo.state = 'over'; solo.crashed = true; solo.throws = []; solo.score = 0; };
+  lane.onLand = () => {
+    if (solo.state !== 'play') return;
+    solo.throws.push(toPct(lane.ratio));
+    if (solo.left === 0){
+      solo.state = 'over'; solo.score = bestAvg(solo.throws);
+      if (solo.score > high){
+        high = solo.score; solo.newHigh = true; solo.highAt = performance.now();
+        store.set('gravitas-high-pct', high);
+      }
+    }
+  };
+  lanes = [lane]; mode = 'solo'; hideUI();
+}
+
+// ---------- multiplayer ----------
+let lobbyWs, roomWs, ms = null, msDeadline = 0, myJumped = false, laneMap = new Map(), ended = false;
+let myToken = null, champTimer = null;
+const CHAMP_RESULTS_MS = 3500;   // how long a winner sees the results before rejoining the line
+const wsUrl = path => `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}${path}`;
+const me = () => ms?.players.find(p => p.pid === ms.you);
+const myLane = () => laneMap.get(ms?.you);
+
+// champ = your token from the game you just won: rejoin at the front of the line
+function play(name, champ){
+  mode = 'queue';
+  const status = el('div', { textContent: champ ? 'you won — staying on…' : 'joining the line…' });
+  showUI(status,
+         el('div', { className: 'dim', textContent: `one game at a time · up to ${ROOM_SIZE} players · winner stays on` }),
+         el('div', { className: 'dim', textContent: `starts at ${ROOM_SIZE} players, or after 20s with 2+` }),
+         el('button', { textContent: 'cancel', onclick: leave }));
+  let matched = false;
+  let url = '/lobby?name=' + encodeURIComponent(name.trim());
+  if (champ) url += '&champ=' + encodeURIComponent(champ);
+  lobbyWs = new WebSocket(wsUrl(url));
+  lobbyWs.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'queue') status.textContent =
+        m.champ ? (m.busy ? 'you won — staying on for the next game…' : `you won — waiting for challengers… ${m.count}/${m.size}`)
+      : m.busy  ? `game in progress · you’re #${m.position} in line`
+      :           `finding players… ${m.count}/${m.size}`;
+    else if (m.type === 'matched'){ matched = true; joinRoom(m.room, m.token); }
+    else if (m.type === 'error'){ matched = true; showMessage(m.msg); }
+  };
+  lobbyWs.onclose = () => { if (!matched && mode === 'queue') showMessage('lost connection to the lobby'); };
+}
+
+function joinRoom(room, token){
+  mode = 'multi'; ms = null; laneMap = new Map(); lanes = []; myJumped = false; ended = false; myToken = token;
+  showUI(el('div', { textContent: 'joining room…' }));
+  roomWs = new WebSocket(wsUrl(`/room/${room}?token=${encodeURIComponent(token)}`));
+  roomWs.onmessage = e => onRoomMsg(JSON.parse(e.data));
+  roomWs.onclose = () => { if (mode === 'multi' && !ended){ ended = true; showMessage('disconnected'); } };
+}
+
+function leave(){
+  const l = lobbyWs, r = roomWs;
+  lobbyWs = roomWs = null; ended = true;
+  clearTimeout(champTimer);
+  showMenu();
+  l?.close(); r?.close();
+}
+
+function onRoomMsg(m){
+  if (m.type === 'booted' || m.type === 'error'){ ended = true; showMessage(m.msg); return; }
+  if (m.type !== 'state' || mode !== 'multi') return;
+
+  const prev = ms;
+  ms = m; msDeadline = performance.now() + m.remaining;
+  setup = { gMul: m.gMul, gapFrac: m.gapFrac };
+  lanes = m.players.map(p => {
+    let l = laneMap.get(p.pid);
+    if (!l){ l = makeLane({ pid: p.pid, you: p.pid === m.you }); laneMap.set(p.pid, l); }
+    l.p = p;
+    return l;
+  });
+
+  if (m.phase === 'aim' && prev?.round !== m.round) myJumped = false;
+
+  // everyone has jumped: replay the other players' jumps (yours already played)
+  if (m.phase === 'reveal' && prev?.phase !== 'reveal'){
+    for (const l of lanes){
+      const r = m.results?.[l.pid];
+      if (!r || r.booted || (l.you && myJumped)) continue;
+      launch(l, r.ratio);
+    }
+  }
+
+  if (m.phase === 'done' && prev?.phase !== 'done'){
+    ended = true;
+    showResults(m);
+    // winner stays on: after a moment to see the results, rejoin at the front of the line
+    if (m.winners.includes(m.you)){
+      const token = myToken;
+      champTimer = setTimeout(() => {
+        if (mode !== 'multi') return;
+        roomWs?.close();
+        play(store.get('gravitas-name') || '', token);
+      }, CHAMP_RESULTS_MS);
+    }
+  }
+  else if (m.phase !== 'connecting') hideUI();
+}
+
+function showResults(m){
+  const youWon = m.winners.includes(m.you);
+  const winnerNames = m.players.filter(p => m.winners.includes(p.pid)).map(p => p.name).join(', ');
+  const rows = [...m.players]
+    .sort((a, b) => b.score - a.score)
+    .map(p => el('tr', { className: m.winners.includes(p.pid) ? 'win' : '' },
+      el('td', { textContent: p.name + (p.pid === m.you ? ' (you)' : '') }),
+      el('td', { textContent: p.status === 'active' ? p.score.toFixed(1) : p.status })));
+  showUI(
+    el('h1', { textContent: youWon ? 'you win' : winnerNames ? `${winnerNames} wins` : 'nobody wins', className: youWon ? 'win' : '' }),
+    el('table', {}, ...rows),
+    ...(youWon
+      ? [el('div', { className: 'dim', textContent: 'you stay on for the next game…' }),
+         el('button', { textContent: 'leave', onclick: leave })]
+      : [el('button', { textContent: 'play again', onclick: () => play(store.get('gravitas-name') || '') }),
+         el('button', { textContent: 'menu', onclick: leave })]),
+  );
+}
+
+const canJumpMulti = () =>
+  ms?.phase === 'aim' && me()?.status === 'active' && !myJumped && !myLane()?.flying;
+
+function release(){
+  if (mode === 'solo' && solo.state === 'play' && !solo.lane.flying){
+    solo.left--;
+    launch(solo.lane, heightRatio(charge, setup.gMul, setup.gapFrac));
+  } else if (mode === 'multi' && canJumpMulti()){
+    myJumped = true;
+    launch(myLane(), heightRatio(charge, setup.gMul, setup.gapFrac));
+    roomWs?.send(JSON.stringify({ type: 'jump', charge }));
+  }
+  holding = false; charge = 0;
+}
+
+// ---------- input ----------
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'BUTTON') return;
+  if (e.code === 'Escape'){ if (mode === 'solo' || mode === 'multi' || mode === 'queue') leave(); return; }
+  if (e.code !== 'Space') return;
+  e.preventDefault();
+  if (e.repeat) return;
+  if (mode === 'solo'){
+    if (solo.lane.flying) return;
+    if (solo.state === 'over') startSolo(); else holding = true;
+  } else if (mode === 'multi' && canJumpMulti()) holding = true;
+});
+addEventListener('keyup', e => {
+  if (e.code !== 'Space') return;
+  if (holding) release();
+  holding = false; charge = 0;
+});
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(t){
+  const dt = Math.min(0.033, (t - last) / 1000); last = t;
+  if (holding) charge = Math.min(1, charge + dt / CHARGE_TIME);
+  // don't get booted for holding too long: auto-release just before the deadline
+  if (holding && mode === 'multi' && t > msDeadline - 300) release();
+  for (const l of lanes) step(l, dt);
+  draw(t);
+  requestAnimationFrame(frame);
+}
+
+function draw(t){
+  const ceil = GROUND - GAP();
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, ceil - CEIL_THICK, W, CEIL_THICK);   // ceiling bar
+  ctx.fillRect(0, GROUND, W, 2);                       // launchpad
+
+  const n = lanes.length;
+  lanes.forEach((l, i) => {
+    if (l.p && (l.p.status === 'booted' || l.p.status === 'left')) return;
+    ctx.fillStyle = l.you ? '#fff' : '#777';
+    ctx.beginPath(); ctx.arc(W * (i + 0.5) / n, GROUND - l.y - R, R, 0, 6.283); ctx.fill();
+  });
+
+  ctx.textAlign = 'center';
+  if (mode === 'solo') drawSoloText(t);
+  else if (mode === 'multi' && ms) drawMultiText(t);
+}
+
+function drawSoloText(t){
+  const s = solo;
+  ctx.font = '16px ui-monospace, Menlo, monospace';
+  ctx.fillStyle = s.crashed ? '#ff3b3b' : s.newHigh ? '#3bff6a' : '#fff';
+  const list = s.throws.map(p => p.toFixed(1) + '%').join('  ');
+  const text = s.state === 'over' && !s.lane.flying
+    ? `${s.score.toFixed(1)}%  ·  best ${high.toFixed(1)}%  —  space to restart`
+    : `${list}${list ? '   ·   ' : ''}${s.left} left   ·   best ${high.toFixed(1)}%`;
+  ctx.save();
+  ctx.translate(W / 2, GROUND + 32);
+  if (s.newHigh){                                    // wiggle that eases out over ~2s
+    const k = (t - s.highAt) / 1000, amp = Math.max(0, 1 - k / 2);
+    ctx.rotate(Math.sin(k * 22) * 0.04 * amp);
+    ctx.translate(Math.sin(k * 17) * 4 * amp, 0);
+  }
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+  ctx.fillStyle = '#555'; ctx.font = '12px ui-monospace, Menlo, monospace';
+  ctx.fillText('practice · esc for menu', W / 2, H - 16);
+}
+
+function drawMultiText(t){
+  const n = lanes.length;
+  lanes.forEach((l, i) => {
+    const p = l.p, x = W * (i + 0.5) / n;
+    const out = p.status === 'booted' || p.status === 'left';
+    const crash = p.status === 'crashed' || l.hit;
+    ctx.fillStyle = crash ? '#ff3b3b' : out ? '#555' : ms.winners?.includes(p.pid) ? '#3bff6a' : l.you ? '#fff' : '#aaa';
+    ctx.font = (l.you ? 'bold ' : '') + '14px ui-monospace, Menlo, monospace';
+    ctx.fillText((p.champ ? '♔ ' : '') + p.name, x, GROUND + 26);
+    ctx.font = '14px ui-monospace, Menlo, monospace';
+    ctx.fillText(out ? p.status : crash ? 'crashed' : p.score.toFixed(1), x, GROUND + 46);
+    ctx.font = '12px ui-monospace, Menlo, monospace';
+    const sub = ms.phase === 'aim' && p.status === 'active'
+      ? (p.jumped || (l.you && myJumped) ? 'jumped' : '…')
+      : p.throws.map(v => v.toFixed(0)).join(' ');
+    ctx.fillText(sub, x, GROUND + 64);
+  });
+
+  let status = '';
+  if (ms.phase === 'connecting') status = 'waiting for players to connect…';
+  else if (ms.phase === 'aim' || ms.phase === 'reveal'){
+    status = `round ${ms.round}/${ms.rounds}`;
+    if (ms.phase === 'aim'){
+      const secs = Math.max(0, Math.ceil((msDeadline - t) / 1000));
+      const you = me();
+      status += you?.status !== 'active' ? '  ·  you’re out, watching'
+              : myJumped ? '  ·  waiting for others'
+              : `  ·  ${secs}s  ·  hold space`;
+    }
+  }
+  ctx.fillStyle = '#888'; ctx.font = '13px ui-monospace, Menlo, monospace';
+  ctx.fillText(status, W / 2, H - 14);
+}
+
+showMenu();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
