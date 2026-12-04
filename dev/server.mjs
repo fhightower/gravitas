@@ -178,5 +178,5 @@ server.on('upgrade', async (req, socket, head) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`gravitas dev server: http://${HOST}:${PORT}`);
-  console.log('open 2+ windows and press play in each -- a room starts after 20s with 2 players');
+  console.log('press play -- a game starts after 20s, with bots in any empty seats');
 });

@@ -9,6 +9,13 @@ const CLEANUP_MS = 5 * 60_000;    // finished rooms delete their storage after t
 const MAX_GAME_MS = 90_000;       // safety net: free the game slot if a game never reports that it ended
 const LOBBY_NAME = 'main';
 
+// Bots fill empty seats. Each bot jumps 1.5-6s into a round (sooner once every human has
+// jumped) and aims for a height around its skill level; better bots aim higher, so they
+// hit the ceiling more often too.
+const BOT_MIN_MS = 1_500, BOT_MAX_MS = 6_000;
+const gauss = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+const botRatio = skill => Math.max(0.3, 0.72 + 0.15 * skill + 0.09 * gauss());
+
 const isUpgrade = req => req.headers.get('Upgrade')?.toLowerCase() === 'websocket';
 const send = (ws, msg) => { try { ws.send(JSON.stringify(msg)); } catch {} };
 const cleanName = n =>
@@ -46,8 +53,9 @@ export default {
 // When a game ends, everyone still in it gets a reserved spot for STAY_MS:
 //   - winner(s) stay on automatically and go to the front of the line
 //   - other players can choose "stay on" and go after whoever was already waiting
-// Players returning this way skip the usual 20s wait, so if seats are free the next game
-// starts as soon as everyone has decided (leaving / closing the tab counts as deciding).
+// A game starts with ROOM_SIZE players, or once anyone in line has waited LOBBY_WAIT_MS, with
+// bots in the empty seats. Players returning from the last game count as having waited, so
+// the next game starts as soon as everyone has decided (leaving / closing the tab counts).
 // Uses the hibernation API, so an idle lobby costs nothing.
 // ---------------------------------------------------------------------------
 export class Lobby extends DurableObject {
@@ -114,25 +122,25 @@ export class Lobby extends DurableObject {
     if (st.busy && Date.now() >= st.busy.until){ st.busy = null; await this.save(); }
     if (st.reserved.length && Date.now() >= st.holdUntil){ st.reserved = []; await this.save(); }
 
-    const waitedSince = p => p.a.w ?? p.a.t;
+    // when the game starts if nobody else shows up: once anyone in line has waited LOBBY_WAIT_MS
+    const startAt = list => list.length ? Math.min(...list.map(p => p.a.w ?? p.a.t)) + LOBBY_WAIT_MS : null;
     let list = this.waiting(exclude);
     if (!st.busy && !this.holding(list)){
-      // full game right away, or 2+ once the second player in line has waited long enough
+      // full game right away, otherwise bots fill the empty seats
       if (list.length >= ROOM_SIZE) await this.startMatch(list.slice(0, ROOM_SIZE));
-      else if (list.length >= 2 && Date.now() >= waitedSince(list[1]) + LOBBY_WAIT_MS) await this.startMatch(list);
+      else if (list.length && Date.now() >= startAt(list)) await this.startMatch(list);
       list = this.waiting(exclude);
     }
 
     const hold = this.holding(list);
+    const at = st.busy || hold ? null : startAt(list);
     list.forEach((p, i) => send(p.ws, {
       type: 'queue', count: list.length, size: ROOM_SIZE, position: i + 1,
       busy: !!st.busy || hold, deciding: !st.busy && hold, champ: !!p.a.champ,
+      startIn: at == null ? null : Math.max(0, at - Date.now()),
     }));
 
-    const next = st.busy ? st.busy.until
-      : hold ? st.holdUntil
-      : list.length >= 2 ? waitedSince(list[1]) + LOBBY_WAIT_MS
-      : null;
+    const next = st.busy ? st.busy.until : hold ? st.holdUntil : at;
     if (next == null) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(next);
   }
@@ -198,6 +206,7 @@ export class Lobby extends DurableObject {
 // can hibernate between events (no setTimeout).
 //
 // Phases: connecting -> (aim -> reveal) x4 -> done
+// Empty seats get bots, which live only here: no sockets, their jumps come from alarms.
 // ---------------------------------------------------------------------------
 export class Room extends DurableObject {
   constructor(ctx, env){
@@ -207,11 +216,15 @@ export class Room extends DurableObject {
 
   // called by the Lobby over RPC
   async init(players, setup){
+    const bots = Array.from({ length: Math.max(0, ROOM_SIZE - players.length) }, (_, i) => ({
+      pid: 'bot' + crypto.randomUUID().slice(0, 5), token: null, name: `bot-${i + 1}`, champ: false,
+      bot: true, skill: Math.random(), connected: true,
+    }));
     this.s = {
-      players: players.map(p => ({ ...p, throws: [], status: 'active', connected: false })),
+      players: [...players, ...bots].map(p => ({ connected: false, ...p, throws: [], status: 'active' })),
       gMul: setup.gMul, gapFrac: setup.gapFrac,
       round: 0, phase: 'connecting', deadline: Date.now() + CONNECT_MS,
-      jumps: {}, results: null, winners: null,
+      jumps: {}, botPlan: {}, results: null, winners: null,
     };
     await this.commit();
   }
@@ -219,7 +232,7 @@ export class Room extends DurableObject {
   async fetch(req){
     const token = new URL(req.url).searchParams.get('token');
     const [client, server] = Object.values(new WebSocketPair());
-    const p = this.s?.players.find(q => q.token === token);
+    const p = token && this.s?.players.find(q => !q.bot && q.token === token);
 
     if (!p || p.connected || p.status !== 'active' || this.s.phase === 'done'){
       server.accept();
@@ -272,46 +285,81 @@ export class Room extends DurableObject {
   async alarm(){
     const s = this.s;
     if (!s) return;
-    if (Date.now() < s.deadline - 50){ await this.ctx.storage.setAlarm(s.deadline); return; }
+    let changed = false;
+    if (this.botsJump()){ changed = true; this.check(); }
 
-    if (s.phase === 'connecting'){
-      for (const p of this.active()) if (!p.connected) p.status = 'booted';
-      this.next();
-    } else if (s.phase === 'aim'){
-      this.resolve();
-    } else if (s.phase === 'reveal'){
-      this.next();
-    } else if (s.phase === 'done'){
-      for (const ws of this.ctx.getWebSockets()) try { ws.close(1000, 'room closed'); } catch {}
-      await this.ctx.storage.deleteAll();
-      this.s = null;
-      return;
+    if (Date.now() >= s.deadline - 50){
+      changed = true;
+      if (s.phase === 'connecting'){
+        for (const p of this.active()) if (!p.connected) p.status = 'booted';
+        this.next();
+      } else if (s.phase === 'aim'){
+        this.resolve();
+      } else if (s.phase === 'reveal'){
+        this.next();
+      } else if (s.phase === 'done'){
+        for (const ws of this.ctx.getWebSockets()) try { ws.close(1000, 'room closed'); } catch {}
+        await this.ctx.storage.deleteAll();
+        this.s = null;
+        return;
+      }
     }
-    await this.commit();
+    if (changed) await this.commit();
+    else await this.ctx.storage.setAlarm(this.wakeAt());
   }
 
   // ---- game logic ----
   player(pid){ return this.s.players.find(p => p.pid === pid); }
   active(){ return this.s.players.filter(p => p.status === 'active'); }
+  pendingBots(){
+    const s = this.s;
+    return s.phase !== 'aim' ? [] : Object.entries(s.botPlan ?? {})
+      .filter(([pid]) => !(pid in s.jumps) && this.player(pid)?.status === 'active');
+  }
+
+  // record the jumps of bots whose time has come; true if any did
+  botsJump(now = Date.now()){
+    let any = false;
+    for (const [pid, b] of this.pendingBots()) if (now >= b.at - 50){ this.s.jumps[pid] = b.ratio; any = true; }
+    return any;
+  }
+
+  // next time the alarm needs to fire: the phase deadline, or sooner for a bot's jump
+  wakeAt(){
+    return Math.min(this.s.deadline, ...this.pendingBots().map(([, b]) => b.at));
+  }
 
   // advance early when nobody is left to wait for
   check(){
     const s = this.s, act = this.active();
     if (s.phase === 'connecting' && act.every(p => p.connected)) this.next();
-    else if (s.phase === 'aim' && act.every(p => p.pid in s.jumps)) this.resolve();
+    else if (s.phase === 'aim'){
+      if (act.every(p => p.pid in s.jumps)) this.resolve();
+      else if (act.every(p => p.bot || p.pid in s.jumps)){
+        // only bots left to jump: don't keep the humans waiting long
+        const soon = Date.now() + 300 + Math.random() * 900;
+        for (const [, b] of this.pendingBots()) b.at = Math.min(b.at, soon);
+      }
+    }
   }
 
   next(){
-    if (this.s.round >= THROWS || this.active().length === 0) this.finish();
+    const s = this.s;
+    // stop once no human is still jumping (no point watching bots play on their own)
+    if (s.round >= THROWS || !this.active().some(p => !p.bot)) this.finish();
     else {
-      const s = this.s;
       s.round++; s.phase = 'aim'; s.jumps = {}; s.results = null;
-      s.deadline = Date.now() + JUMP_MS;
+      const now = Date.now();
+      s.deadline = now + JUMP_MS;
+      s.botPlan = {};
+      for (const p of this.active()) if (p.bot)
+        s.botPlan[p.pid] = { ratio: botRatio(p.skill), at: now + BOT_MIN_MS + Math.random() * (BOT_MAX_MS - BOT_MIN_MS) };
     }
   }
 
   resolve(){
     const s = this.s;
+    this.botsJump(Infinity);   // bots never get booted
     s.results = {};
     for (const p of this.active()){
       if (!(p.pid in s.jumps)){
@@ -353,7 +401,7 @@ export class Room extends DurableObject {
 
   async commit(){
     await this.ctx.storage.put('s', this.s);
-    await this.ctx.storage.setAlarm(this.s.deadline);
+    await this.ctx.storage.setAlarm(this.wakeAt());
     this.broadcast();
 
     // free the game slot and reserve spots for everyone still here, so they can stay on
@@ -364,7 +412,7 @@ export class Room extends DurableObject {
       await this.ctx.storage.put('s', s);
       try {
         const stayers = s.players
-          .filter(p => p.connected && (p.status === 'active' || p.status === 'crashed'))
+          .filter(p => !p.bot && p.connected && (p.status === 'active' || p.status === 'crashed'))
           .map(p => ({ token: p.token, name: p.name, champ: s.winners.includes(p.pid) }));
         const r = await this.lobby().gameOver(this.ctx.id.toString(), stayers);
         s.queued = r?.queued ?? 0;
@@ -392,7 +440,7 @@ export class Room extends DurableObject {
       gMul: s.gMul, gapFrac: s.gapFrac,
       remaining: Math.max(0, s.deadline - now),
       players: s.players.map(p => ({
-        pid: p.pid, name: p.name, status: p.status, throws: p.throws, champ: !!p.champ,
+        pid: p.pid, name: p.name, status: p.status, throws: p.throws, champ: !!p.champ, bot: !!p.bot,
         score: p.status === 'crashed' ? 0 : bestSum(p.throws),
         jumped: p.pid in s.jumps,
       })),
