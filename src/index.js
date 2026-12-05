@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
-  ROOM_SIZE, THROWS, JUMP_MS, LOBBY_WAIT_MS, REVEAL_MS, STAY_MS,
+  ROOM_SIZE, THROWS, CHARGE_TIME, JUMP_MS, LOBBY_WAIT_MS, REVEAL_MS, STAY_MS,
   randomSetup, heightRatio, toPct, crashed, bestSum,
 } from '../public/shared.js';
 
@@ -9,12 +9,22 @@ const CLEANUP_MS = 5 * 60_000;    // finished rooms delete their storage after t
 const MAX_GAME_MS = 90_000;       // safety net: free the game slot if a game never reports that it ended
 const LOBBY_NAME = 'main';
 
-// Bots fill empty seats. Each bot jumps 1.5-6s into a round (sooner once every human has
-// jumped) and aims for a height around its skill level; better bots aim higher, so they
-// hit the ceiling more often too.
-const BOT_MIN_MS = 1_500, BOT_MAX_MS = 6_000;
+// Bots fill empty seats. A bot plays like a person timing a hold: its first jump is a
+// cautious guess (it hasn't seen this game's gravity yet), later ones aim near the ceiling
+// with a timing error that grows with the length of the hold, plus ~30ms of slop that
+// matters most on short holds. Better bots aim higher and are steadier. Tuned so the best
+// of 3 bots scores ~273 (91% a jump) at the median and crashes in ~8% of games.
+// A bot jumps after 1-3s of "thinking" plus the time its hold takes (sooner once every
+// human has jumped).
+const BOT_THINK_MIN = 1_000, BOT_THINK_MAX = 3_000;
 const gauss = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
-const botRatio = skill => Math.max(0.3, 0.72 + 0.15 * skill + 0.09 * gauss());
+function botJump(skill, round, touch){     // touch = seconds of holding that reach the ceiling
+  const first = round === 1;
+  const aim = first ? 0.55 + 0.15 * skill : 0.83 + 0.10 * skill;
+  const spread = first ? 0.2 : Math.hypot(0.07 - 0.02 * skill, 0.03 / touch);
+  const ratio = Math.max(0.1, aim * (1 + spread * gauss()));
+  return { ratio, holdMs: Math.min(ratio, 1) * touch * 1000 };
+}
 
 const isUpgrade = req => req.headers.get('Upgrade')?.toLowerCase() === 'websocket';
 const send = (ws, msg) => { try { ws.send(JSON.stringify(msg)); } catch {} };
@@ -352,8 +362,11 @@ export class Room extends DurableObject {
       const now = Date.now();
       s.deadline = now + JUMP_MS;
       s.botPlan = {};
-      for (const p of this.active()) if (p.bot)
-        s.botPlan[p.pid] = { ratio: botRatio(p.skill), at: now + BOT_MIN_MS + Math.random() * (BOT_MAX_MS - BOT_MIN_MS) };
+      const touch = CHARGE_TIME / heightRatio(1, s.gMul, s.gapFrac);   // height is linear in charge
+      for (const p of this.active()) if (p.bot){
+        const { ratio, holdMs } = botJump(p.skill, s.round, touch);
+        s.botPlan[p.pid] = { ratio, at: now + BOT_THINK_MIN + Math.random() * (BOT_THINK_MAX - BOT_THINK_MIN) + holdMs };
+      }
     }
   }
 

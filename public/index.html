@@ -117,7 +117,10 @@ function showMessage(text){
 }
 
 // ---------- practice (single player) ----------
-let solo, high = +store.get('gravitas-high-pct') || 0;
+// v2: scores from before the 3s charge aren't comparable, so they're dropped
+const HIGH_KEY = 'gravitas-high-pct-v2';
+try { localStorage.removeItem('gravitas-high-pct'); } catch {}
+let solo, high = +store.get(HIGH_KEY) || 0;
 function startSolo(){
   setup = randomSetup();
   const lane = makeLane({ you: true });
@@ -130,7 +133,7 @@ function startSolo(){
       solo.state = 'over'; solo.score = bestAvg(solo.throws);
       if (solo.score > high){
         high = solo.score; solo.newHigh = true; solo.highAt = performance.now();
-        store.set('gravitas-high-pct', high);
+        store.set(HIGH_KEY, high);
       }
     }
   };
