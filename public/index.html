@@ -21,13 +21,24 @@
   #ui table{border-collapse:collapse;margin:4px 0 10px}
   #ui td{padding:3px 12px;text-align:left}
   #ui td:last-child{text-align:right}
+  #ui details{max-width:340px;font-size:13px;color:#aaa;text-align:left;line-height:1.45}
+  #ui summary{cursor:pointer;color:#888;text-align:center;list-style:none}
+  #ui summary::-webkit-details-marker{display:none}
+  #ui summary::before{content:'+ '}
+  #ui summary::after{content:' +'}
+  #ui details[open] summary::before{content:'– '}
+  #ui details[open] summary::after{content:' –'}
+  #ui summary:hover,#ui summary:focus-visible{color:#fff;outline:none}
+  #ui details ul{margin:10px 0 0;padding-left:18px}
+  #ui details li{margin:5px 0}
+  #ui details strong{color:#fff;font-weight:400}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
 <div id="ui" hidden></div>
 <script type="module">
-import { THROWS, CHARGE_TIME, ROOM_SIZE, LOBBY_WAIT_MS, randomSetup, heightRatio, toPct, crashed, bestAvg } from './shared.js';
+import { THROWS, COUNT, CHARGE_TIME, ROOM_SIZE, JUMP_MS, LOBBY_WAIT_MS, randomSetup, heightRatio, toPct, crashed, bestAvg } from './shared.js';
 
 const cv = document.getElementById('c'), ctx = cv.getContext('2d'), ui = document.getElementById('ui');
 const R = 16, CEIL_THICK = 30;
@@ -82,7 +93,23 @@ function showMenu(){
     el('button', { textContent: 'play', onclick: () => play(name.value) }),
     el('button', { textContent: 'practice', onclick: startSolo }),
     el('div', { className: 'dim', textContent: 'hold space to charge · release to jump · don’t touch the ceiling' }),
+    rules(),
   );
+}
+
+// collapsed "how scoring works" section for the menu and the line
+function rules(){
+  const li = text => el('li', { textContent: text });
+  return el('details', {},
+    el('summary', { textContent: 'how scoring works' }),
+    el('ul', {},
+      li('Each jump scores its height as a % of the way to the ceiling (100 = touching it).'),
+      el('li', {}, el('strong', { textContent: `You get ${THROWS} jumps — your score is the sum of your best ${COUNT}.` })),
+      li('Touch the ceiling and your score is wiped to 0, and you sit out the rest of the game.'),
+      li(`You have ${JUMP_MS / 1000}s to jump each round, or you’re booted.`),
+      li('Every game has a new ceiling height and gravity, the same for everyone in it.'),
+      li('Highest score wins, and the winner stays on for the next game.'),
+    ));
 }
 function showMessage(text){
   showUI(el('div', { textContent: text }), el('button', { textContent: 'menu', onclick: showMenu }));
@@ -127,7 +154,8 @@ function play(name, rejoin, won){
   showUI(queueStatus,
          el('div', { className: 'dim', textContent: `one game at a time · up to ${ROOM_SIZE} players · winner stays on` }),
          el('div', { className: 'dim', textContent: `starts at ${ROOM_SIZE} players, or after ${LOBBY_WAIT_MS / 1000}s with bots in the empty seats` }),
-         el('button', { textContent: 'cancel', onclick: leave }));
+         el('button', { textContent: 'cancel', onclick: leave }),
+         rules());
   let matched = false;
   let url = '/lobby?name=' + encodeURIComponent(name.trim());
   if (rejoin) url += '&rejoin=' + encodeURIComponent(rejoin);
@@ -279,7 +307,7 @@ function release(){
 
 // ---------- input ----------
 addEventListener('keydown', e => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'BUTTON') return;
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'BUTTON' || e.target.tagName === 'SUMMARY') return;
   if (e.code === 'Escape'){ if (mode === 'solo' || mode === 'multi' || mode === 'queue') leave(); return; }
   if (e.code !== 'Space') return;
   e.preventDefault();
